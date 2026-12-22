@@ -1,0 +1,17 @@
+# Local environment variables and secrets
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python and Django-generated files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+staticfiles/
+
+# Local caches and task scheduler state
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+**/celerybeat-schedule*
