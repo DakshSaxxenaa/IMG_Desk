@@ -50,7 +50,7 @@ class IssueSerializer(serializers.ModelSerializer):
             "updated_at",
             "activities",
         ]
-        read_only_fields = ["id", "identifier", "status", "reporter_email", "created_at", "updated_at"]
+        read_only_fields = ["id", "identifier","reporter_email", "created_at", "updated_at"]
 
 
 class TriageActionSerializer(serializers.Serializer):

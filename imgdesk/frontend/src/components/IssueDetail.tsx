@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import {
   FileText,
   Image as ImageIcon,
@@ -11,11 +11,20 @@ import {
   Check,
   AlertCircle,
 } from "lucide-react";
-import type { Issue } from "../api/client";
+import {
+  type Issue,
+  type Comment,
+  type IssueActivity,
+  fetchComments,
+  addComment,
+  fetchIssueActivity,
+  updateIssue,
+} from "../api/client";
 
 interface IssueDetailProps {
   issue: Issue;
   onBack: () => void;
+  onUpdated?: () => void;
 }
 
 const INITIAL_SUBISSUES = [
@@ -23,35 +32,77 @@ const INITIAL_SUBISSUES = [
   { id: "CHK-144", title: "Handle expired state param", done: false },
 ];
 
-export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
+function getInitials(nameOrEmail: string): string {
+  const clean = nameOrEmail.split("@")[0].trim();
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase() || "??";
+}
+
+function formatRelativeTime(iso: string): string {
+  const diffMs = Date.now() - new Date(iso).getTime();
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins} min${mins === 1 ? "" : "s"} ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hour${hrs === 1 ? "" : "s"} ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+function formatActivityText(a: IssueActivity): string {
+  const actor = a.actor_email.split("@")[0];
+  const meta = a.metadata || {};
+  if (a.action === "status_changed") {
+    return `${actor} moved status from ${String(meta.from ?? "")} to ${String(meta.to ?? "")}`;
+  }
+  if (a.action === "priority_changed") {
+    return `${actor} changed priority from ${String(meta.from ?? "")} to ${String(meta.to ?? "")}`;
+  }
+  if (a.action === "commented") {
+    return `${actor} added a ${String(meta.visibility ?? "public")} comment`;
+  }
+  return `${actor} • ${a.action.replace(/_/g, " ")}`;
+}
+
+export default function IssueDetail({ issue, onBack, onUpdated }: IssueDetailProps) {
   const [status, setStatus] = useState(issue.status);
   const [priority, setPriority] = useState(issue.priority);
-  const [assignee, setAssignee] = useState(issue.assignee_email ?? "Rohan K.");
+  const [assignee, setAssignee] = useState(issue.assignee_email ?? "Unassigned");
   const [subIssues, setSubIssues] = useState(INITIAL_SUBISSUES);
+
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [activities, setActivities] = useState<IssueActivity[]>([]);
   const [commentText, setCommentText] = useState("");
   const [visibility, setVisibility] = useState<"public" | "internal">("internal");
-  const [comments, setComments] = useState([
-    {
-      id: "1",
-      author: "Prof. Sharma",
-      initials: "PS",
-      avatarCls: "bg-indigo-100 text-indigo-700",
-      time: "1 hour ago",
-      visibility: "public" as const,
-      body: "Several faculty members in the Civil Engineering department reported this exact redirect loop when opening grade submission links from email notifications.",
-      code: "",
-    },
-    {
-      id: "2",
-      author: "Rohan K.",
-      initials: "RK",
-      avatarCls: "bg-amber-100 text-amber-700",
-      time: "35 mins ago",
-      visibility: "internal" as const,
-      body: "Confirmed in staging: expired sessions leave orphaned rows in oauth_states instead of rotating on re-auth. Checking active stale sessions before deploying the middleware patch:",
-      code: "SELECT count(*) FROM oauth_states\nWHERE expires_at < NOW() AND consumed_at IS NULL;",
-    },
-  ]);
+  const [posting, setPosting] = useState(false);
+  const [savingProp, setSavingProp] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setStatus(issue.status);
+    setPriority(issue.priority);
+    setAssignee(issue.assignee_email ?? "Unassigned");
+  }, [issue]);
+
+  const loadFeed = useCallback(async () => {
+    try {
+      const [cData, aData] = await Promise.all([
+        fetchComments(issue.identifier),
+        fetchIssueActivity(issue.identifier),
+      ]);
+      setComments(cData);
+      setActivities(aData);
+    } catch {
+      // Keep UI responsive even if feed fetch fails
+    }
+  }, [issue.identifier]);
+
+  useEffect(() => {
+    loadFeed();
+  }, [loadFeed]);
 
   const toggleSubIssue = (id: string) => {
     setSubIssues((prev) =>
@@ -59,22 +110,58 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
     );
   };
 
-  const handleAddComment = () => {
-    if (!commentText.trim()) return;
-    setComments((prev) => [
-      ...prev,
-      {
-        id: String(Date.now()),
-        author: "Aarav",
-        initials: "AA",
-        avatarCls: "bg-indigo-100 text-indigo-700",
-        time: "Just now",
-        visibility,
-        body: commentText.trim(),
-        code: "",
-      },
-    ]);
-    setCommentText("");
+  const handleStatusChange = async (nextStatus: string) => {
+    const prev = status;
+    setStatus(nextStatus);
+    setSavingProp(true);
+    setError("");
+    try {
+      await updateIssue(issue.identifier, { status: nextStatus });
+      await loadFeed();
+      onUpdated?.();
+    } catch {
+      setStatus(prev);
+      setError("Failed to update status.");
+    } finally {
+      setSavingProp(false);
+    }
+  };
+
+  const handlePriorityChange = async (nextPriority: string) => {
+    const prev = priority;
+    setPriority(nextPriority);
+    setSavingProp(true);
+    setError("");
+    try {
+      await updateIssue(issue.identifier, { priority: nextPriority });
+      await loadFeed();
+      onUpdated?.();
+    } catch {
+      setPriority(prev);
+      setError("Failed to update priority.");
+    } finally {
+      setSavingProp(false);
+    }
+  };
+
+  const handleAddComment = async () => {
+    if (!commentText.trim() || posting) return;
+    setPosting(true);
+    setError("");
+    try {
+      const newComment = await addComment(
+        issue.identifier,
+        commentText.trim(),
+        visibility
+      );
+      setComments((prev) => [...prev, newComment]);
+      setCommentText("");
+      await loadFeed();
+    } catch {
+      setError("Failed to post comment.");
+    } finally {
+      setPosting(false);
+    }
   };
 
   const doneCount = subIssues.filter((s) => s.done).length;
@@ -86,7 +173,7 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
         {/* Breadcrumb */}
         <div className="flex items-center gap-1.5 text-xs text-slate-500">
           <button onClick={onBack} className="hover:text-slate-800 hover:underline">
-            Chakra
+            {issue.app_key || "Chakra"}
           </button>
           <span>/</span>
           <button onClick={onBack} className="hover:text-slate-800 hover:underline">
@@ -96,6 +183,12 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
           <span className="font-mono font-medium text-slate-800">{issue.identifier}</span>
         </div>
 
+        {error && (
+          <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {error}
+          </div>
+        )}
+
         {/* Title */}
         <h1 className="mt-3 text-xl font-semibold tracking-tight text-slate-900">
           {issue.title}
@@ -103,8 +196,7 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
 
         {/* Description */}
         <p className="mt-4 text-sm leading-relaxed text-slate-700">
-          {issue.description ||
-            "When a faculty or student session cookie expires while the tab remains open, clicking any protected route triggers a redirect loop without clearing the stale oauth_state cookie."}
+          {issue.description || "No description provided."}
         </p>
 
         {/* Attachments */}
@@ -182,66 +274,77 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
             Activity &amp; Comments
           </h2>
 
-          {/* Status event */}
-          <div className="mb-4 flex items-center gap-2 text-xs text-slate-500">
-            <div className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-100 text-[10px] font-semibold text-slate-600">
-              AA
-            </div>
-            <span>
-              <strong className="font-semibold text-slate-800">Aarav</strong> moved
-              status from <strong className="text-slate-700">Todo</strong> to{" "}
-              <strong className="text-slate-700">In Progress</strong> • 2 hours ago
-            </span>
-          </div>
-
-          <div className="space-y-4">
-            {comments.map((c) => {
-              const isInternal = c.visibility === "internal";
-              return (
-                <div
-                  key={c.id}
-                  className={`rounded-xl border p-4 ${
-                    isInternal
-                      ? "border-amber-200 bg-amber-50/70"
-                      : "border-slate-200 bg-white"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <div
-                        className={`flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-semibold ${c.avatarCls}`}
-                      >
-                        {c.initials}
-                      </div>
-                      <span className="text-xs font-semibold text-slate-800">
-                        {c.author}
-                      </span>
-                      {isInternal ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                          <Lock className="h-2.5 w-2.5" />
-                          Internal (IMG Only)
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                          Public (Visible to Reporter)
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-[11px] text-slate-400">{c.time}</span>
+          {/* Activity events */}
+          {activities.length > 0 && (
+            <div className="mb-4 space-y-2">
+              {activities.map((a) => (
+                <div key={a.id} className="flex items-center gap-2 text-xs text-slate-500">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[10px] font-semibold text-slate-600">
+                    {getInitials(a.actor_email)}
                   </div>
-
-                  <p className="mt-2.5 text-xs leading-relaxed text-slate-700">
-                    {c.body}
-                  </p>
-
-                  {c.code && (
-                    <pre className="mt-3 overflow-x-auto rounded-lg border border-amber-200/70 bg-white/90 p-3 font-mono text-[11px] text-slate-800">
-                      {c.code}
-                    </pre>
-                  )}
+                  <span>
+                    {formatActivityText(a)} • {formatRelativeTime(a.created_at)}
+                  </span>
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          )}
+
+          {/* Comments */}
+          <div className="space-y-4">
+            {comments.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-slate-200 px-4 py-5 text-center text-xs text-slate-400">
+                No comments yet. Start the discussion below.
+              </p>
+            ) : (
+              comments.map((c) => {
+                const isInternal = c.visibility === "internal";
+                return (
+                  <div
+                    key={c.id}
+                    className={`rounded-xl border p-4 ${
+                      isInternal
+                        ? "border-amber-200 bg-amber-50/70"
+                        : "border-slate-200 bg-white"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div
+                          className={`flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-semibold ${
+                            isInternal
+                              ? "bg-amber-100 text-amber-700"
+                              : "bg-indigo-100 text-indigo-700"
+                          }`}
+                        >
+                          {getInitials(c.author_name || c.author_email)}
+                        </div>
+                        <span className="text-xs font-semibold text-slate-800">
+                          {c.author_name || c.author_email}
+                        </span>
+                        {isInternal ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                            <Lock className="h-2.5 w-2.5" />
+                            Internal (IMG Only)
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                            Public (Visible to Reporter)
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-slate-400">
+                        {formatRelativeTime(c.created_at)}
+                      </span>
+                    </div>
+
+                    <p className="mt-2.5 whitespace-pre-wrap text-xs leading-relaxed text-slate-700">
+                      {c.body}
+                    </p>
+                  </div>
+                );
+              })
+            )}
           </div>
 
           {/* Comment Composer */}
@@ -290,10 +393,11 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
 
               <button
                 type="button"
+                disabled={posting || !commentText.trim()}
                 onClick={handleAddComment}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
+                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-50"
               >
-                Comment
+                {posting ? "Posting..." : "Comment"}
               </button>
             </div>
           </div>
@@ -301,10 +405,15 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
       </main>
 
       {/* Right Properties Panel */}
-     <aside className="w-full shrink-0 border-t border-slate-200 bg-[#FAFAFA] p-5 lg:w-72 lg:overflow-y-auto lg:border-l lg:border-t-0">
-        <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-          Properties
-        </h3>
+      <aside className="w-full shrink-0 border-t border-slate-200 bg-[#FAFAFA] p-5 lg:w-72 lg:overflow-y-auto lg:border-l lg:border-t-0">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Properties
+          </h3>
+          {savingProp && (
+            <span className="text-[10px] font-medium text-indigo-600">Saving...</span>
+          )}
+        </div>
 
         <div className="mt-4 space-y-3.5 text-xs">
           {/* Status */}
@@ -313,14 +422,16 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
             <div className="relative">
               <select
                 value={status}
-                onChange={(e) => setStatus(e.target.value)}
+                onChange={(e) => handleStatusChange(e.target.value)}
                 className="appearance-none rounded-md border border-slate-200 bg-white py-1 pl-2.5 pr-6 text-xs font-medium text-slate-800 outline-none"
               >
+                <option value="triage">Triage</option>
                 <option value="backlog">Backlog</option>
                 <option value="todo">Todo</option>
                 <option value="in_progress">In Progress</option>
                 <option value="in_review">In Review</option>
                 <option value="done">Done</option>
+                <option value="cancelled">Cancelled</option>
               </select>
               <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
             </div>
@@ -333,13 +444,14 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
               <AlertCircle className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-red-500" />
               <select
                 value={priority}
-                onChange={(e) => setPriority(e.target.value)}
+                onChange={(e) => handlePriorityChange(e.target.value)}
                 className="appearance-none rounded-md border border-red-200 bg-red-50 py-1 pl-6 pr-6 text-xs font-medium text-red-700 outline-none"
               >
-                <option value="urgent">Urgent</option>
-                <option value="high">High</option>
-                <option value="medium">Medium</option>
+                <option value="none">None</option>
                 <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
               </select>
               <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-red-400" />
             </div>
@@ -348,18 +460,9 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
           {/* Assignee */}
           <div className="flex items-center justify-between">
             <span className="text-slate-500">Assignee</span>
-            <div className="relative">
-              <select
-                value={assignee}
-                onChange={(e) => setAssignee(e.target.value)}
-                className="appearance-none rounded-md border border-slate-200 bg-white py-1 pl-2.5 pr-6 text-xs font-medium text-slate-800 outline-none"
-              >
-                <option value="Rohan K.">Rohan K.</option>
-                <option value="Aarav">Aarav</option>
-                <option value="Unassigned">Unassigned</option>
-              </select>
-              <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
-            </div>
+            <span className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800">
+              {assignee}
+            </span>
           </div>
 
           {/* Labels */}
@@ -375,19 +478,11 @@ export default function IssueDetail({ issue, onBack }: IssueDetailProps) {
             </div>
           </div>
 
-          {/* Due Date */}
+          {/* Reporter */}
           <div className="flex items-center justify-between">
-            <span className="text-slate-500">Due Date</span>
-            <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
-              Dec 02, 2026
-            </span>
-          </div>
-
-          {/* Related Issues */}
-          <div className="flex items-center justify-between">
-            <span className="text-slate-500">Related Issues</span>
-            <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-              Blocks <span className="font-mono text-indigo-600">CHK-146</span>
+            <span className="text-slate-500">Reporter</span>
+            <span className="truncate max-w-[140px] rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+              {issue.reporter_email || "—"}
             </span>
           </div>
         </div>

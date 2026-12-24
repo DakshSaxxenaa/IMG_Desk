@@ -14,6 +14,8 @@ urlpatterns = [
     path("api/health/", health_check),
     path("api/", include("apps.issues.urls")),
     path("", include("apps.mcp.urls")),
+    path("api/auth/", include("apps.accounts.urls")),
+    path("api/incidents/", include("apps.incidents.urls")),
 ]
 
 if settings.DEBUG:

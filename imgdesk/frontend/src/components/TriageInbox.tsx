@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   GitMerge,
@@ -6,9 +6,7 @@ import {
   Building2,
   Mail,
   Link as LinkIcon,
-  Image as ImageIcon,
   ChevronDown,
-  Plus,
   ArrowLeft,
 } from "lucide-react";
 import { triageIssue, type Issue } from "../api/client";
@@ -18,6 +16,7 @@ const TYPE_STYLES: Record<string, { label: string; cls: string }> = {
   content_update: { label: "Content Update", cls: "bg-blue-50 text-blue-600" },
   feature_request: { label: "Feature Request", cls: "bg-indigo-50 text-indigo-600" },
   user_data_change: { label: "User Data", cls: "bg-amber-50 text-amber-700" },
+  something_is_down: { label: "Outage", cls: "bg-red-100 text-red-700" },
 };
 
 function timeAgo(iso: string) {
@@ -37,19 +36,31 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
   const queue = issues.filter((i) => i.status === "triage");
   const [selectedId, setSelectedId] = useState<string | null>(queue[0]?.id ?? null);
   const [targetStatus, setTargetStatus] = useState("todo");
-  const [priority, setPriority] = useState("high");
-  const [assignee, setAssignee] = useState("Rohan K.");
+  const [priority, setPriority] = useState("medium");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
   const selected = queue.find((i) => i.id === selectedId) ?? queue[0] ?? null;
+
+  useEffect(() => {
+    if (selected) {
+      setPriority(selected.priority && selected.priority !== "none" ? selected.priority : "medium");
+      setError("");
+    }
+  }, [selected?.id]);
 
   const handleAction = async (action: "accept" | "duplicate" | "decline") => {
     if (!selected) return;
     setBusy(true);
+    setError("");
     try {
-      await triageIssue(selected.identifier, action, targetStatus);
+      await triageIssue(selected.identifier, action, targetStatus, priority);
       setSelectedId(null);
       onTriaged();
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to triage issue. Check backend permissions.";
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -58,12 +69,15 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
   return (
     <div className="flex min-w-0 flex-1 overflow-hidden">
       {/* Middle Column: Triage Queue */}
-      <section className={`w-full shrink-0 flex-col border-r border-slate-200 bg-white lg:flex lg:w-80 ${
+      <section
+        className={`w-full shrink-0 flex-col border-r border-slate-200 bg-white lg:flex lg:w-80 ${
           selectedId ? "hidden" : "flex"
-        }`}>
+        }`}
+      >
         <div className="flex h-14 shrink-0 items-center border-b border-slate-200 px-4">
           <h2 className="text-sm font-semibold text-slate-900">
-            Triage Queue <span className="font-normal text-slate-500">({queue.length} unreviewed)</span>
+            Triage Queue{" "}
+            <span className="font-normal text-slate-500">({queue.length} unreviewed)</span>
           </h2>
         </div>
 
@@ -110,9 +124,11 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
       </section>
 
       {/* Right Pane: Issue Triage Detail */}
-      <main className={`min-w-0 flex-1 flex-col overflow-y-auto bg-white lg:flex ${
+      <main
+        className={`min-w-0 flex-1 flex-col overflow-y-auto bg-white lg:flex ${
           selectedId ? "flex" : "hidden"
-        }`}>
+        }`}
+      >
         {!selected ? (
           <div className="flex flex-1 items-center justify-center text-sm text-slate-400">
             Select an issue from the queue to triage.
@@ -157,6 +173,12 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
               </button>
             </div>
 
+            {error && (
+              <div className="mx-6 mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {error}
+              </div>
+            )}
+
             {/* Property Chips Bar */}
             <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-6 py-2.5">
               <div className="relative">
@@ -185,23 +207,6 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
                 </select>
                 <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
               </div>
-
-              <div className="relative">
-                <select
-                  value={assignee}
-                  onChange={(e) => setAssignee(e.target.value)}
-                  className="appearance-none rounded-md border border-slate-200 bg-white py-1 pl-2.5 pr-7 text-xs font-medium text-slate-700 outline-none"
-                >
-                  <option value="Rohan K.">Assignee: Rohan K.</option>
-                  <option value="Aarav">Assignee: Aarav</option>
-                  <option value="Unassigned">Assignee: Unassigned</option>
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
-              </div>
-
-              <button className="inline-flex items-center gap-1 rounded-md border border-dashed border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50">
-                Labels: <Plus className="h-3 w-3" /> Add label
-              </button>
             </div>
 
             {/* Issue Content */}
@@ -237,8 +242,7 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
                 <span className="text-slate-300">•</span>
                 <span className="inline-flex items-center gap-1.5">
                   <LinkIcon className="h-3.5 w-3.5 text-slate-400" />
-                  Affected URL:{" "}
-                  <span className="font-medium text-indigo-600">chakra.iitr.ac.in/results</span>
+                  App key: <span className="font-mono font-medium text-indigo-600">{selected.app_key}</span>
                 </span>
               </div>
 
@@ -246,20 +250,6 @@ export default function TriageInbox({ issues, onTriaged }: TriageInboxProps) {
               <p className="text-sm leading-relaxed text-slate-700">
                 {selected.description || "No description provided by the reporter."}
               </p>
-
-              {/* Attachments Preview Placeholder */}
-              <div>
-                <h3 className="mb-2 text-xs font-semibold text-slate-700">Attachments (1)</h3>
-                <div className="overflow-hidden rounded-lg border border-slate-200">
-                  <div className="flex items-center justify-between bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <ImageIcon className="h-3.5 w-3.5 text-slate-400" />
-                      error_screenshot.png
-                    </span>
-                    <span className="text-slate-400">420 KB</span>
-                  </div>
-                </div>
-              </div>
             </div>
           </>
         )}
